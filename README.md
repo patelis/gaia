@@ -166,7 +166,7 @@ All unit tests run offline with mocked network/model/sandbox calls — verifying
 
 ## Scope & Known Limitations
 
-- **Upstream HF Scoring API File Endpoint (`huggingface/agents-course#624`)**: The hosted Unit 4 scoring Space (`GET /files/{task_id}`) intermittently returns HTTP `404` for tasks with attached files. When this occurs, `file_downloader_node` injects a clear `[FILE UNAVAILABLE]` signal after bounded retries so the agent responds with `unknown` rather than looping or fabricating. To evaluate all file-bearing tasks end-to-end, use `python -m eval.run_local_eval`.
+- **Upstream HF Scoring API File Endpoint (`huggingface/agents-course#624`)**: The hosted Unit 4 scoring Space (`GET /files/{task_id}`) intermittently returns HTTP `404` for tasks with attached files. When this occurs, `file_downloader_node` injects a clear `[FILE UNAVAILABLE]` signal after bounded retries so the agent responds with `unknown` rather than looping or fabricating. 
 - **Visual Video Frame Counting**: `youtube_transcript` handles spoken narration and captions cleanly, while fine-grained visual counting across silent video frames is outside the scope of a transcript + single-image VLM stack.
 
 ## License
