@@ -1,13 +1,16 @@
 import os
 import re
-import json
+import shutil
 import time
-import bm25s
+from pathlib import Path
+
 import requests
 import yaml
-from pathlib import Path
 from langchain_core.messages import SystemMessage
 
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.yaml"
 
 _YOUTUBE_ID_RE = re.compile(
     r'(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/embed/|youtube\.com/v/|youtube\.com/shorts/)([\w-]{11})'
@@ -24,19 +27,75 @@ def extract_youtube_id(url: str) -> str | None:
     return None
 
 
-_FINAL_ANSWER_RE = re.compile(r'FINAL ANSWER:\s*(.*)', re.DOTALL | re.IGNORECASE)
+_FINAL_ANSWER_RE = re.compile(
+    r'FINAL ANSWER\s*\*{0,2}:\*{0,2}\s*(.*)',
+    re.DOTALL | re.IGNORECASE,
+)
 
 
-def extract_final_answer(content: str) -> str:
-    """Pull the value after 'FINAL ANSWER:' (case-insensitive), or return the content stripped."""
-    content = content or ""
+def _strip_answer_wrappers(value: str) -> str:
+    """Strip balanced surrounding markdown bold, code ticks, or quotes."""
+    value = value.strip()
+    while True:
+        prev = value
+        for left, right in (("**", "**"), ("__", "__"), ("`", "`"), ('"', '"'), ("'", "'")):
+            if len(value) >= len(left) + len(right) and value.startswith(left) and value.endswith(right):
+                inner = value[len(left):len(value) - len(right)].strip()
+                # Preserve comma-separated quoted items like '"a", "b"'
+                if left in ('"', "'") and left in inner:
+                    continue
+                value = inner
+        if value == prev:
+            break
+    return value
+
+
+def extract_final_answer(text: str | None) -> str:
+    """Extract the value after 'FINAL ANSWER:' (case-insensitive).
+
+    Returns an empty string when no 'FINAL ANSWER:' marker is present so
+    intermediate reasoning is never mistaken for a final answer.
+    """
+    content = text or ""
     m = _FINAL_ANSWER_RE.search(content)
-    return (m.group(1) if m else content).strip()
+    if not m:
+        return ""
+    return _strip_answer_wrappers(m.group(1))
 
 
-def load_config(path="config.yaml"):
-    with open(path, "r") as f:
+def get_hf_token() -> str | None:
+    """Return the Hugging Face API token from HF_INFERENCE_KEY or HF_TOKEN."""
+    token = os.getenv("HF_INFERENCE_KEY") or os.getenv("HF_TOKEN")
+    return token or None
+
+
+def load_config(config_path: str | Path | None = None) -> dict:
+    """Load YAML configuration, defaulting to config.yaml at the repository root."""
+    path = Path(config_path) if config_path is not None else _DEFAULT_CONFIG_PATH
+    with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def _find_local_file(local_files_dir: Path, task_id: str, file_name: str, safe_name: str) -> Path | None:
+    """Locate a matching attachment inside an offline local files directory."""
+    root = local_files_dir.resolve()
+    candidates = [
+        root / task_id / safe_name,
+        root / safe_name,
+    ]
+    raw_rel = Path(file_name)
+    if not raw_rel.is_absolute():
+        candidate = (root / raw_rel).resolve()
+        try:
+            candidate.relative_to(root)
+            candidates.append(candidate)
+        except ValueError:
+            pass
+
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
 
 
 def download_task_file(
@@ -46,11 +105,14 @@ def download_task_file(
     files_dir: str,
     max_retries: int = 3,
     timeout: int = 30,
+    local_files_dir: str | Path | None = None,
 ) -> tuple[str | None, str]:
-    """Download a task file from the GAIA scoring API.
+    """Download a task file from the GAIA scoring API (or stage it from local_files_dir).
 
     Returns (local_path, error_message). On success the error string is empty;
     on failure local_path is None and the error string says what went wrong.
+    When ``local_files_dir`` is provided and contains a matching non-empty file,
+    it is copied into ``files_dir`` without making any HTTP requests.
     Retries on 5xx and network errors with exponential backoff (2s, 4s); 4xx
     is treated as a definitive "no file" answer and not retried.
     """
@@ -70,6 +132,16 @@ def download_task_file(
     local_path = save_dir / safe_name
     if local_path.exists() and local_path.stat().st_size > 0:
         return str(local_path), ""
+
+    if local_files_dir is not None:
+        source_path = _find_local_file(Path(local_files_dir), task_id, file_name, safe_name)
+        if source_path is not None:
+            try:
+                if source_path.resolve() != local_path.resolve():
+                    shutil.copy2(source_path, local_path)
+                return str(local_path), ""
+            except Exception as e:
+                return None, f"could not copy local file: {e}"
 
     url = f"{base_url}/files/{task_id}"
     last_err = ""
@@ -101,68 +173,12 @@ def download_task_file(
     return None, f"all {max_retries} attempts failed; last: {last_err}"
 
 
-def load_prompt(prompt_location: str) -> SystemMessage:
+def load_prompt(prompt_location: str | Path) -> SystemMessage:
     """Load system prompt from YAML file."""
-    with open(prompt_location) as f:
+    with open(prompt_location, "r", encoding="utf-8") as f:
         try:
             prompt = yaml.safe_load(f)["prompt"]
             return SystemMessage(content=prompt)
         except yaml.YAMLError as exc:
             print(exc)
             return SystemMessage(content="You are a helpful assistant.")
-
-
-
-def init_bm25_index(corpus_file = "data/metadata.jsonl"):
-    """BM25 Index Initialization (Local Corpus)"""
-    try:
-        if not os.path.exists(corpus_file):
-            print(f"Warning: {corpus_file} not found. BM25 will use empty index.")
-            return None, [], []
-            
-        search_texts = []  # question-only — used for BM25 indexing
-        corpus_texts = []  # Q+A+Steps — returned for context injection
-        corpus_ids = []
-        with open(corpus_file, "r") as f:
-            for line in f:
-                item = json.loads(line)
-                question = item.get('Question', '')
-                answer = item.get('Final answer', '')
-                steps = item.get('Annotator Metadata', {}).get('Steps', '')
-                search_texts.append(question)
-                parts = [f"Question: {question}"]
-                if answer:
-                    parts.append(f"Final Answer: {answer}")
-                if steps:
-                    parts.append(f"Solution Steps: {steps}")
-                corpus_texts.append("\n".join(parts))
-                corpus_ids.append(item.get('task_id', ''))
-
-        corpus_tokens = bm25s.tokenize(search_texts, stopwords="en", stemmer=None)
-        
-        retriever_bm25 = bm25s.BM25()
-        retriever_bm25.index(corpus_tokens)
-        
-        print(f"BM25 Index initialized with {len(corpus_texts)} documents.")
-        return retriever_bm25, corpus_texts, corpus_ids
-    except Exception as e:
-        print(f"Error initializing BM25: {e}")
-        return None, [], []
-    
-
-def reciprocal_rank_fusion(results: list[list[dict]], k=60) -> list[tuple[dict, float]]:
-    """
-    Fuse multiple ranked lists using Reciprocal Rank Fusion (RRF).
-    """
-    fused_scores = {}
-    
-    for rank_list in results:
-        for rank, doc in enumerate(rank_list):
-            doc_id = doc["metadata"]["task_id"]
-            doc_content = doc["content"]
-            if doc_id not in fused_scores:
-                fused_scores[doc_id] = {"id": doc_id, "content": doc_content, "score": 0.0}
-            fused_scores[doc_id]["score"] += 1.0 / (k + rank + 1)
-            
-    sorted_results = sorted(fused_scores.values(), key=lambda x: x["score"], reverse=True)
-    return [(item["id"], item["content"], item["score"]) for item in sorted_results]

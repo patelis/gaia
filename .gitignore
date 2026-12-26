@@ -10,16 +10,18 @@ notebooks/figures/*
 # Python-generated files
 __pycache__/
 *.py[oc]
+.pytest_cache/
 build/
 dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# Virtual environments & secrets
 .venv
 .env
 
-# Test Files
-test*
-
+# Runtime artifacts, caches & retired files
+data/task_files/
+.eval_cache/
+retired/
 models/*

@@ -1,142 +1,174 @@
-# 🌍 GAIA Benchmark Agent
+# GAIA Benchmark Agent
 
-**An autonomous, multi-modal agent that tackles the GAIA reasoning benchmark.**
+**An autonomous, multi-modal LangGraph agent built for the GAIA Level-1 benchmark, featuring ephemeral in-memory `bm25s` session RAG, E2B Firecracker sandboxing, bespoke MediaWiki tooling, and a standalone FastMCP server.**
 
 ![Python](https://img.shields.io/badge/Python-3.13-blue.svg)
-![LangGraph](https://img.shields.io/badge/LangGraph-Orchestration-orange.svg)
-![HuggingFace](https://img.shields.io/badge/HuggingFace-Inference-yellow.svg)
-![Supabase](https://img.shields.io/badge/Supabase-Vector_Store-green.svg)
-![License](https://img.shields.io/badge/License-MIT-yellow.svg)
+![LangGraph](https://img.shields.io/badge/LangGraph-State_Machine-orange.svg)
+![HuggingFace](https://img.shields.io/badge/HuggingFace-Inference_Providers-yellow.svg)
+![E2B](https://img.shields.io/badge/E2B-Firecracker_Sandbox-purple.svg)
+![FastMCP](https://img.shields.io/badge/FastMCP-MediaWiki_Server-teal.svg)
+![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 > [!NOTE]
-> Developed as part of the **Hugging Face Agents Course (Unit 4: GAIA)**.
+> Built for the **Hugging Face Agents Course (Unit 4: GAIA Benchmark)** using an open-weight model stack served via Hugging Face Inference Providers.
 
-## 📖 Overview
+## Overview
 
-GAIA tasks require multi-step reasoning, tool use, and the ability to process diverse file types (documents, spreadsheets, audio, images, code). This agent uses a **LangGraph** state machine to plan, retrieve few-shot context, call tools, and produce a strictly-formatted answer.
+GAIA tasks demand multi-step web research, historical point-in-time verification, multi-modal file parsing (PDF, Office documents, spreadsheets, audio, images, ZIP archives), and deterministic computation, all evaluated under a strict exact-match scoring contract.
 
-The solver model is **`Qwen/Qwen3-32B`** via Hugging Face Inference Providers; the formatter (separate node) reuses the same model bound to a single `emit_final_answer` tool to enforce the strict GAIA output contract. A Supabase + BM25 hybrid retriever surfaces similar past tasks as few-shot exemplars.
-
-## 🚀 Key Features
-
-- **🧠 Plan-Execute-Observe-Refine loop** driven by LangGraph.
-- **🪜 Two-stage output**: a solver node reasons freely, then a dedicated formatter node returns the GAIA-compliant answer via a Pydantic-shaped tool call — eliminating regex parsing of the LLM's free text.
-- **📂 Multi-modal file processing**:
-  - **Documents**: PDF, Word (`.docx`), PowerPoint (`.pptx`), Text
-  - **Data**: Excel (`.xlsx`, multi-sheet), CSV, JSON-LD, PDB (Protein Data Bank)
-  - **Media**: Audio transcription (`openai/whisper-large-v3` via HF), image analysis (`Qwen/Qwen3-VL-32B-Instruct`)
-  - **Code**: Python source files (read & execute)
-  - **Archives**: ZIP extraction + inspection
-- **🔍 Hybrid RAG**: Vector search (Supabase RPC over `Alibaba-NLP/gte-modernbert-base`) **+** BM25 over a local 165-question corpus, fused with Reciprocal Rank Fusion, then reranked with a ModernBERT cross-encoder.
-- **🌐 Web tooling**: DuckDuckGo, Tavily, Wikipedia, ArXiv, full-page extraction (Trafilatura), YouTube transcripts.
-- **🛠️ Modular tool layout**: tools are organised by domain in `gaia/tools/` (basic, web, files, media, dispatcher) so adding a new capability is a single-file change.
-
-## 🏗️ Architecture
+This agent runs a 4-node **LangGraph** state machine that stages task attachments, reasons over a focused 12-tool surface with ephemeral per-task document indexing, executes Python inside isolated sandboxes, and emits strictly formatted answers through a 3-tier constrained formatter.
 
 ```mermaid
-graph TD
-    START --> FileDL["File Downloader<br/>(fetches /files/{task_id})"]
-    FileDL --> Retriever["Retriever<br/>(Vector + BM25 + RRF)"]
-    Retriever --> Reranker["Reranker<br/>(ModernBERT cross-encoder)"]
-    Reranker --> Processor["Solver<br/>(Qwen3-32B + tools)"]
-    Processor -->|tool call| Tools["Tool Node"]
+flowchart TD
+    START(("START")) --> FileDL["file_downloader_node (Stages attachment or reports unavailable)"]
+    FileDL --> Processor["processor_node (Qwen3-32B + 12 bound tools)"]
+    Processor -->|"tool_calls"| Tools["tools (LangGraph ToolNode)"]
     Tools --> Processor
-    Processor -->|done| Formatter["Formatter<br/>(emit_final_answer tool)"]
-    Formatter --> END
+    Processor -->|"done"| Formatter["formatter_node (3-tier emit_final_answer cascade)"]
+    Formatter --> END(("END"))
 ```
 
-| Node | Role |
-| :--- | :--- |
-| **`file_downloader_node`** | If the question has an associated file, download from `{api.base_url}/files/{task_id}` and cache on disk under `data/task_files/{task_id}/`. |
-| **`retriever_node`** | Hybrid search: Supabase vector RPC + local BM25 over `data/metadata.jsonl`, fused with RRF. Returns up to 20 candidate task IDs. |
-| **`reranker_node`** | `Alibaba-NLP/gte-reranker-modernbert-base` re-scores candidates and injects the top-K as few-shot examples (Question + Final Answer + Solution Steps). |
-| **`processor_node`** | Qwen3-32B with all tools bound. Reasons, calls tools, loops until satisfied. |
-| **`tools`** | LangGraph `ToolNode` executing the chosen tool, then returning control to the processor. |
-| **`formatter_node`** | A second Qwen3-32B call bound to a single `emit_final_answer(answer: str)` tool — produces the strictly-formatted value the GAIA scorer compares against. |
+For a full technical breakdown of state flow, chunking mechanics, sandbox isolation, and design trade-offs, see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**.
 
-## 🛠️ Stack
+## Key Engineering Highlights
 
-| Category | Libraries | Purpose |
+- **Ephemeral In-Memory `bm25s` Session RAG**: Long fetched documents (`> 4,000` chars) (Wikipedia articles, web pages, PDFs, transcripts) are chunked with structure awareness (preserving Markdown headings, tables, and `.navbox` blocks) and indexed in RAM per task. Tools return a compact **Document Receipt** (metadata, TOC, opening excerpt) while the solver queries deep sections via `search_session_docs`. Tabular files (`.csv`, `.xlsx`) bypass text chunking to preserve row/column alignment, and every `SessionDocStore` is cleared in `finally:` for strict per-task isolation.
+- **E2B Firecracker Sandbox + Hardened Fallback**: `python_eval` runs Python inside isolated `e2b-code-interpreter` Firecracker microVMs with automatic upload of local task files (`file_paths`), 30s timeouts, and 8,000-char output caps. When `E2B_API_KEY` is unset (and `fallback_to_local: true`), it falls back cleanly to a timeout-bounded local subprocess with guaranteed temporary file cleanup.
+- **Disciplined 12-Tool Surface**: Consolidates file parsing behind a unified `read_file` dispatcher (PDF, DOCX, PPTX with tables & speaker notes, text/code, CSV, multi-sheet Excel, Zip-Slip-hardened ZIP extraction, and audio transcription) alongside bespoke MediaWiki tools (`wikipedia_page_fetch` with `.navbox` preservation and `wikipedia_page_as_of` for exact `oldid` historical snapshots) and lazy multimodal inference.
+- **Two-Stage Reasoning & 3-Tier Constrained Formatter**: Decouples free-form reasoning (`processor_node`) from strict exact-match output (`formatter_node`), cascading from `tool_choice="emit_final_answer"` to a bounded plain-text retry (`<= 200` chars) and a deterministic `FINAL ANSWER:` regex fallback without ever leaking raw reasoning.
+- **Standalone FastMCP MediaWiki Server**: `gaia/mcp_wiki_server.py` exposes `wikipedia_page_fetch` and `wikipedia_page_as_of` over both `stdio` and `streamable-http` MCP transports for reuse in external MCP clients.
+- **Streaming Gradio UI & Isolated Offline Evaluation**: `app.py` streams row-by-row progress updates to keep HF Spaces WebSockets alive, while `eval/run_local_eval.py` provides an isolated offline GAIA Level-1 evaluation harness outside the runtime package.
+
+## Model Stack (Spring 2025)
+
+All models run via Hugging Face Inference Providers (`provider: "auto"`) with lazy client initialization, keeping local container footprint lean for CPU-only Spaces:
+
+| Role | Model ID | Used By |
 | :--- | :--- | :--- |
-| **Orchestration** | `langgraph`, `langchain`, `langchain-huggingface` | State graph, tool binding, structured output. |
-| **LLM / VLM / ASR** | `huggingface_hub` Inference API | `Qwen/Qwen3-32B`, `Qwen/Qwen3-VL-32B-Instruct`, `openai/whisper-large-v3`. |
-| **Embeddings & Vector Store** | `sentence-transformers`, `supabase` | Semantic search via `Alibaba-NLP/gte-modernbert-base`. |
-| **Keyword search** | `bm25s` | Local BM25 index over the 165-question GAIA corpus. |
-| **Documents** | `pypdf`, `python-docx`, `python-pptx`, `openpyxl` | Office formats. |
-| **Data** | `polars`, `biopython` | Tabular and PDB structural analysis. |
-| **Media** | `pillow`, `librosa`, `soundfile` | Image + audio I/O. |
-| **Web** | `ddgs`, `tavily-python`, `wikipedia`, `arxiv`, `trafilatura`, `youtube-transcript-api` | Search, page extraction, captions. |
-| **UI** | `gradio` | Evaluation runner (HF Space entry point). |
+| **Reasoning, Tool Calling & Formatting** | `Qwen/Qwen3-32B` | `processor_node`, `formatter_node` |
+| **Vision-Language QA** | `Qwen/Qwen2.5-VL-72B-Instruct` | `analyze_image` |
+| **Speech-to-Text (ASR)** | `openai/whisper-large-v3` | `read_file` (audio attachments) |
 
-## 💻 Installation & Setup
+All model IDs, sampling parameters (`repetition_penalty: 1.0`, `thinking_enabled: false`), RAG thresholds, and sandbox settings are configurable in [`config.yaml`](config.yaml).
+
+## Tooling Surface (12 Tools)
+
+| Tool | Category | Purpose |
+| :--- | :--- | :--- |
+| `tavily_web_search` | Web Search | High-precision web search via `tavily-python` |
+| `duck_web_search` | Web Search | Fallback web search via DuckDuckGo (`ddgs`) |
+| `wiki_search` | Wikipedia | Search Wikipedia article titles and summaries |
+| `wikipedia_page_fetch` | Wikipedia | Full article extraction preserving `.navbox` templates (auto-indexed if `> 4k` chars) |
+| `wikipedia_page_as_of` | Wikipedia | Historical MediaWiki `oldid` snapshot as of a specific ISO date (auto-indexed if `> 4k` chars) |
+| `arxiv_search` | Research | Search and retrieve arXiv paper metadata and abstracts |
+| `fetch_webpage` | Web Extraction | Clean main-content extraction via `trafilatura` (auto-indexed if `> 4k` chars) |
+| `youtube_transcript` | Media | Fetch YouTube captions/transcripts (auto-indexed if `> 4k` chars) |
+| `read_file` | Files & Audio | Unified dispatcher for PDF, DOCX, PPTX, TXT/code/JSON, CSV, multi-sheet XLSX, ZIP, and audio transcription |
+| `analyze_image` | Vision | Targeted visual QA over local image attachments via `Qwen2.5-VL-72B-Instruct` |
+| `python_eval` | Computation | Sandboxed Python execution (E2B Firecracker microVM or hardened local fallback) with optional `file_paths` staging |
+| `search_session_docs` | Session RAG | BM25 lexical search over long documents indexed during the current task |
+
+## Quickstart & Environment Variables
+
+Requires **Python 3.13+** (see `.python-version`).
 
 ```bash
 git clone <repo_url>
 cd gaia
-uv sync                            # or: pip install -r requirements.txt
-cp .env.example .env               # populate the keys below
+uv sync                            # core runtime + dev dependencies
+# Optional: include `datasets` for the offline GAIA evaluation harness:
+# uv sync --extra eval
+# Or install core runtime with pip:
+# pip install -r requirements.txt
+
+cp .env.example .env
 ```
 
-Required environment variables (place in `.env` or set as HF Space Secrets):
+Configure the following keys in `.env` (or as Hugging Face Space Secrets):
 
-| Variable | Required? | Purpose |
+| Variable | Requirement | Description |
 | :--- | :--- | :--- |
-| `HF_INFERENCE_KEY` | yes | Hugging Face token — must have **"Make calls to Inference Providers"** permission. |
-| `SUPABASE_URL` | yes (if `retrievers.enable_vector_search: true`) | Supabase project URL. |
-| `SUPABASE_SERVICE_KEY` | yes (same) | Supabase `service_role` key. |
-| `TAVILY_API_KEY` | optional | Only needed when the agent picks `tavily_web_search`. |
+| `HF_INFERENCE_KEY` | **Required** | Hugging Face token with **"Make calls to Inference Providers"** permission (`HF_TOKEN` is also accepted as fallback). |
+| `TAVILY_API_KEY` | **Required** (for Tavily) | API key for `tavily_web_search`. |
+| `E2B_API_KEY` | **Recommended** | API key for E2B Firecracker microVM execution in `python_eval`. When unset, falls back to a hardened local subprocess if `sandbox.fallback_to_local: true` in `config.yaml`. |
 
-## 🎮 Usage
+## Usage
 
-Start the Gradio interface:
+### 1. Gradio App (Hugging Face Space Entry Point)
 
 ```bash
 python app.py
 ```
 
-The UI requires a Hugging Face login. Click **"Run Evaluation & Submit All Answers"** to fetch the GAIA question set, run the agent on each, and submit to the scoring API.
+Sign in with your Hugging Face account via the UI and click **"Run Evaluation & Submit All Answers"** to fetch the live Unit 4 question set, stream per-task progress, and submit predictions to the scoring API.
 
-> [!NOTE]
-> **Known limitation — file-based questions are currently unanswerable.** As of the latest test pass, the scoring API (`GET /files/{task_id}`) returns `404 "No file path associated with task_id …"` for every task in the current round that has an attached file (chess image, audio recipes, the Python script, the fast-food sales spreadsheet). The agent recovers cleanly — it calls `retry_file_download` once and then emits `FINAL ANSWER: unknown` rather than fabricating — but those questions can't be scored until the API serves the underlying files again.
-> See https://github.com/huggingface/agents-course/issues/624 for progress on resolution of this issue.
+### 2. Offline GAIA Level-1 Evaluation Harness
 
-To (re)populate the Supabase vector store from the local corpus:
+Install the optional `eval` dependency (`uv sync --extra eval` or `pip install ".[eval]"`) and run:
 
 ```bash
-python scripts/create_vector_database.py
+python -m eval.run_local_eval
 ```
 
-## 📂 Project Structure
+The harness downloads `gaia-benchmark/GAIA` (`2023_level1`, `validation`) into gitignored `.eval_cache/`, stages only raw attachment files into a temporary directory for the agent, scores predictions with official GAIA exact-match normalization, and writes JSON + Markdown reports to `.eval_cache/`. Supports `--limit N`, `--task-ids ...`, and live Unit 4 question-ID intersection.
 
+### 3. Standalone FastMCP MediaWiki Server
+
+Expose `wikipedia_page_fetch` and `wikipedia_page_as_of` to any MCP-compatible client:
+
+```bash
+# Default stdio transport (Claude Desktop, Cursor, local MCP clients)
+python -m gaia.mcp_wiki_server
+
+# Networked Streamable HTTP transport
+python -m gaia.mcp_wiki_server --transport streamable-http --host 127.0.0.1 --port 8000
 ```
+
+### 4. Unit Tests
+
+```bash
+pytest
+```
+
+All unit tests run offline with mocked network/model/sandbox calls — verifying `SessionDocStore` chunking & isolation, `python_eval` E2B/local execution, multi-sheet Excel & Zip Slip defenses, MediaWiki parsing, `formatter_node` 3-tier fallback, and FastMCP tool registration.
+
+## Project Structure
+
+```text
 .
-├── app.py                              # HF Space entry point (Gradio)
-├── config.yaml                         # All tunable parameters
-├── pyproject.toml / requirements.txt   # Dependencies (uv + pip parity)
-├── gaia/                               # Application package
-│   ├── agent.py                        # LangGraph nodes, graph, formatter
+├── app.py                              # Streaming Gradio UI (HF Space entry point)
+├── config.yaml                         # Centralized model, RAG, sandbox & graph config
+├── .env.example                        # Documented environment variable template
+├── pyproject.toml / requirements.txt   # Synchronized Python 3.13 manifests
+├── docs/
+│   └── ARCHITECTURE.md                 # Full technical architecture & diagrams
+├── eval/
+│   └── run_local_eval.py               # Isolated offline GAIA L1 evaluation CLI
+├── gaia/
+│   ├── agent.py                        # Lazy 4-node LangGraph builder & 3-tier formatter
 │   ├── states.py                       # AgentState TypedDict
-│   ├── utils.py                        # config / prompt loaders, BM25, RRF, answer + youtube helpers
+│   ├── session_rag.py                  # Ephemeral in-memory bm25s SessionDocStore
+│   ├── mcp_wiki_server.py              # Standalone FastMCP MediaWiki server
+│   ├── utils.py                        # Config loader, HF token helper, downloader, answer parser
 │   ├── prompts/
-│   │   ├── prompt.yaml                 # Solver system prompt
-│   │   └── vlm_prompt.yaml             # analyze_image system prompt
+│   │   ├── prompt.yaml                 # Domain-general solver system prompt
+│   │   └── vlm_prompt.yaml             # Vision-language analysis prompt
 │   └── tools/
-│       ├── __init__.py                 # Aggregates tools_list
-│       ├── basic.py                    # calculator, python_eval
-│       ├── web.py                      # ddg / tavily / wiki / wikipedia_page_fetch / arxiv / fetch_webpage / youtube_transcript / retry_file_download
-│       ├── files.py                    # PDF, DOCX, PPTX, TXT, CSV, XLSX, JSON-LD, PDB, Python, ZIP
-│       ├── media.py                    # analyze_image (VLM), transcribe_audio (ASR), shared HF client
-│       └── dispatcher.py               # read_file extension router
-├── scripts/
-│   └── create_vector_database.py       # One-shot embedder for Supabase
-├── notebooks/                          # Exploratory work
-├── data/
-│   └── metadata.jsonl                  # Local GAIA corpus (165 examples)
-└── models/                             # HF model cache (gitignored)
+│       ├── __init__.py                 # 12-tool registry (ALL_TOOLS / get_tools)
+│       ├── basic.py                    # python_eval (E2B + hardened local fallback)
+│       ├── web.py                      # Search, MediaWiki (oldid + .navbox), arXiv, web, YouTube
+│       ├── files.py                    # PDF, DOCX, PPTX, text, CSV, XLSX, Zip-Slip-safe ZIP
+│       ├── media.py                    # Lazy analyze_image (VLM) & transcribe_audio (ASR)
+│       ├── dispatcher.py               # Unified read_file router + tabular bypass
+│       └── rag.py                      # search_session_docs tool
+└── tests/                              # Offline unit test suite (pytest)
 ```
 
-All tunable knobs — model IDs, retrieval depth, thinking mode, recursion limit — live in `config.yaml`; no code change required to swap models or tweak retrieval.
+## Scope & Known Limitations
 
-## 📜 License
+- **Upstream HF Scoring API File Endpoint (`huggingface/agents-course#624`)**: The hosted Unit 4 scoring Space (`GET /files/{task_id}`) intermittently returns HTTP `404` for tasks with attached files. When this occurs, `file_downloader_node` injects a clear `[FILE UNAVAILABLE]` signal after bounded retries so the agent responds with `unknown` rather than looping or fabricating. To evaluate all file-bearing tasks end-to-end, use `python -m eval.run_local_eval`.
+- **Visual Video Frame Counting**: `youtube_transcript` handles spoken narration and captions cleanly, while fine-grained visual counting across silent video frames is outside the scope of a transcript + single-image VLM stack.
 
-This project is licensed under the MIT License — see [LICENSE](LICENSE) for the full text.
+## License
+
+This project is licensed under the MIT License — see [LICENSE](LICENSE) for details.
