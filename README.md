@@ -1,6 +1,6 @@
 # GAIA Benchmark Agent
 
-**An autonomous, multi-modal LangGraph agent built for the GAIA Level-1 benchmark, featuring ephemeral in-memory `bm25s` session RAG, E2B Firecracker sandboxing, bespoke MediaWiki tooling, and a standalone FastMCP server.**
+**An autonomous, multi-modal LangGraph agent built for the GAIA Level-1 benchmark.**
 
 ![Python](https://img.shields.io/badge/Python-3.13-blue.svg)
 ![LangGraph](https://img.shields.io/badge/LangGraph-State_Machine-orange.svg)
@@ -39,7 +39,7 @@ For a full technical breakdown of state flow, chunking mechanics, sandbox isolat
 - **Standalone FastMCP MediaWiki Server**: `gaia/mcp_wiki_server.py` exposes `wikipedia_page_fetch` and `wikipedia_page_as_of` over both `stdio` and `streamable-http` MCP transports for reuse in external MCP clients.
 - **Streaming Gradio UI & Isolated Offline Evaluation**: `app.py` streams row-by-row progress updates to keep HF Spaces WebSockets alive, while `eval/run_local_eval.py` provides an isolated offline GAIA Level-1 evaluation harness outside the runtime package.
 
-## Model Stack (Spring 2025)
+## Model Stack
 
 All models run via Hugging Face Inference Providers (`provider: "auto"`) with lazy client initialization, keeping local container footprint lean for CPU-only Spaces:
 
